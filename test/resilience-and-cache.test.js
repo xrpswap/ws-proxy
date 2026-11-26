@@ -1488,6 +1488,47 @@ test('28. Batch of 10 sequential orders exceeding burst stays on sticky node via
   }
 });
 
+test('29. Node hideWsUrl defaults to false and redacts wsUrl from stats when true without affecting connectivity', async () => {
+  const defaultCfg = createConfig();
+  for (const node of defaultCfg.nodes) {
+    assert.equal(node.hideWsUrl, false);
+  }
+
+  const env = await setupCluster([
+    {
+      id: 'n-private',
+      roles: ['normal'],
+      hideWsUrl: true,
+      rateLimit: { ratePerSec: 20, burst: 20 },
+    },
+    {
+      id: 'n-public',
+      roles: ['normal'],
+      rateLimit: { ratePerSec: 20, burst: 10 },
+    },
+  ]);
+
+  try {
+    const stats = env.proxy.getStats();
+    const priv = stats.nodes.find((n) => n.id === 'n-private');
+    const pub = stats.nodes.find((n) => n.id === 'n-public');
+
+    assert.equal(priv.hideWsUrl, true);
+    assert.equal(priv.wsUrl, null);
+    assert.equal(pub.hideWsUrl, false);
+    assert.equal(pub.wsUrl, env.mocks['n-public'].wsUrl);
+
+    const client = await connectClient(env.proxyUrl);
+    const resp = await sendAndWait(client, { id: 'priv-1', command: 'ping' });
+    assert.equal(resp.status, 'success');
+    assert.equal(resp._mockNode, 'n-private');
+    client.close();
+  } finally {
+    await env.teardown();
+  }
+});
+
+
 
 
 

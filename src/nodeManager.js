@@ -314,6 +314,7 @@ export class NodeRuntime {
   constructor(nodeConfig, limits, manager) {
     this.id = nodeConfig.id;
     this.wsUrl = nodeConfig.wsUrl;
+    this.hideWsUrl = Boolean(nodeConfig.hideWsUrl);
     this.roles = [...nodeConfig.roles];
     this.poolSize = nodeConfig.poolSize ?? 2;
     this.maxPathConns = nodeConfig.maxPathConns ?? 0;
@@ -679,7 +680,8 @@ export class NodeRuntime {
 
     return {
       id: this.id,
-      wsUrl: this.wsUrl,
+      wsUrl: this.hideWsUrl ? null : this.wsUrl,
+      hideWsUrl: this.hideWsUrl,
       roles: [...this.roles],
       circuitState: this.circuitState,
       isOnline: activePoolConns > 0,

@@ -1,6 +1,7 @@
 export interface NodeStats {
   id: string;
-  wsUrl: string;
+  wsUrl: string | null;
+  hideWsUrl?: boolean;
   roles: string[];
   circuitState: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
   isOnline: boolean;

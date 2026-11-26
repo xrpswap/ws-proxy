@@ -110,6 +110,7 @@ export const config = {
     {
       id: 'xrplcluster',
       wsUrl: 'wss://xrplcluster.com/',
+      hideWsUrl: false,
       roles: ['normal', 'history', 'path'],
       poolSize: 1,
       maxPathConns: 2,
@@ -119,6 +120,7 @@ export const config = {
     {
       id: 'xrpl.ws',
       wsUrl: 'wss://xrpl.ws/',
+      hideWsUrl: false,
       roles: ['normal', 'history', 'path'],
       poolSize: 1,
       maxPathConns: 2,
@@ -128,6 +130,7 @@ export const config = {
     {
       id: 'xrpl.link',
       wsUrl: 'wss://xrpl.link/',
+      hideWsUrl: false,
       roles: ['normal', 'history', 'submit'],
       poolSize: 1,
       maxPathConns: 0,
@@ -137,6 +140,7 @@ export const config = {
     {
       id: 'ripple-s1',
       wsUrl: 'wss://s1.ripple.com/',
+      hideWsUrl: false,
       roles: ['normal', 'history', 'submit'],
       poolSize: 1,
       maxPathConns: 0,
@@ -146,6 +150,7 @@ export const config = {
     {
       id: 'ripple-s2',
       wsUrl: 'wss://s2.ripple.com/',
+      hideWsUrl: false,
       roles: ['normal', 'history', 'submit'],
       poolSize: 1,
       maxPathConns: 0,
@@ -155,6 +160,7 @@ export const config = {
     {
       id: 'honeycluster',
       wsUrl: 'wss://honeycluster.io/',
+      hideWsUrl: false,
       roles: ['normal', 'submit'],
       poolSize: 1,
       maxPathConns: 0,
@@ -168,6 +174,7 @@ function cloneNode(node) {
   return {
     id: node.id,
     wsUrl: node.wsUrl,
+    hideWsUrl: Boolean(node.hideWsUrl),
     roles: Array.isArray(node.roles) ? [...node.roles] : ['normal'],
     poolSize: node.poolSize ?? 2,
     maxPathConns: node.maxPathConns ?? 0,

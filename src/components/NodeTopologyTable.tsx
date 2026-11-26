@@ -192,12 +192,14 @@ export function NodeTopologyTable({
                       <div className="font-medium text-slate-900 whitespace-nowrap">
                         {node.id}
                       </div>
-                      <div
-                        className="text-xs text-slate-500 font-mono truncate max-w-[165px]"
-                        title={node.wsUrl}
-                      >
-                        {node.wsUrl}
-                      </div>
+                      {!node.hideWsUrl && node.wsUrl && (
+                        <div
+                          className="text-xs text-slate-500 font-mono truncate max-w-[165px]"
+                          title={node.wsUrl}
+                        >
+                          {node.wsUrl}
+                        </div>
+                      )}
                     </td>
 
                     <td className="py-3 px-2.5 align-middle">
