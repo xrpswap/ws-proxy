@@ -236,8 +236,13 @@ export class MockXrpldNode {
             io_latency_ms: 1,
             server_state: 'full',
             validated_ledger: {
-              seq: this.ledgerIndex,
+              age: 1,
+              base_fee: 10,
+              base_fee_xrp: 0.00001,
               hash: '4BC50C9B0D8515D3EAAE1E74B29A95804346C491EE1A95BF25E4AAB854A6A652',
+              reserve_base_xrp: 1,
+              reserve_inc_xrp: 0.2,
+              seq: this.ledgerIndex,
             },
           },
         };

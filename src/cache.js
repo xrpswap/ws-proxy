@@ -79,7 +79,10 @@ export class ReadCache {
     const promise = (async () => {
       const raw = await fetcher();
       const stripped = stripId(raw);
-      if (stripped && stripped.status !== 'error') {
+      const isIncompleteServerInfo =
+        payload?.command === 'server_info' &&
+        typeof stripped?.result?.info?.validated_ledger?.base_fee_xrp !== 'number';
+      if (stripped && stripped.status !== 'error' && !isIncompleteServerInfo) {
         this.entries.set(key, {
           value: stripped,
           expiresAt: Date.now() + this.ttlMs,

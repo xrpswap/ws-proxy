@@ -40,6 +40,14 @@ function isUpstreamLoadRejection(msg) {
   );
 }
 
+function isIncompleteServerInfoResponse(payload, msg) {
+  if (payload?.command !== 'server_info' || !msg || msg.status !== 'success') {
+    return false;
+  }
+  const baseFeeXrp = msg.result?.info?.validated_ledger?.base_fee_xrp;
+  return typeof baseFeeXrp !== 'number' || !Number.isFinite(baseFeeXrp);
+}
+
 class UpstreamPoolConnection {
   constructor(node, index, manager) {
     this.node = node;
@@ -971,9 +979,16 @@ export class NodeManager {
       if (aOpen !== bOpen) return bOpen - aOpen;
 
       if (preferSafeLag && maxSeq !== null) {
+        const aUnsupported = !a.ledgerStreamSupported;
+        const bUnsupported = !b.ledgerStreamSupported;
+        if (aUnsupported !== bUnsupported) return aUnsupported ? 1 : -1;
+
         const aUnknown = a.lastValidatedSeq === null;
         const bUnknown = b.lastValidatedSeq === null;
-        if (aUnknown !== bUnknown) return aUnknown ? -1 : 1;
+        if (aUnknown !== bUnknown) {
+          const preferUnknownFirst = !this.isLedgerStreamEnabled();
+          return preferUnknownFirst ? (aUnknown ? -1 : 1) : aUnknown ? 1 : -1;
+        }
 
         const aSafe =
           a.lastValidatedSeq !== null && maxSeq - a.lastValidatedSeq <= maxSafeLag;
@@ -1227,6 +1242,21 @@ export class NodeManager {
           node.retriedOut += 1;
           this.totalRetries += 1;
           pendingRetrySource = { node, reason: response.error };
+          continue;
+        }
+        return response;
+      }
+
+      if (isIncompleteServerInfoResponse(payload, response)) {
+        excludedNodeIds.add(node.id);
+        const { healthyConnected } = this.getEligibleStatelessNodes(
+          routeInfo.role,
+          excludedNodeIds,
+        );
+        if (healthyConnected.length > 0 && attempt + 1 < ledgerMaxAttempts) {
+          node.retriedOut += 1;
+          this.totalRetries += 1;
+          pendingRetrySource = { node, reason: 'incompleteServerInfo' };
           continue;
         }
         return response;

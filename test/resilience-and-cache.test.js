@@ -1528,6 +1528,121 @@ test('29. Node hideWsUrl defaults to false and redacts wsUrl from stats when tru
   }
 });
 
+test('30. Incomplete server_info missing validated_ledger.base_fee_xrp retries on healthy peer and is never cached', async () => {
+  const http = await import('node:http');
+  const { WebSocketServer } = await import('ws');
+
+  let returnIncomplete = true;
+  const srv = http.createServer();
+  const wss = new WebSocketServer({ server: srv });
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const req = JSON.parse(raw.toString('utf8'));
+      if (req.command === 'server_info') {
+        ws.send(
+          JSON.stringify({
+            id: req.id,
+            status: 'success',
+            type: 'response',
+            result: {
+              info: returnIncomplete
+                ? {
+                    build_version: '2.3.0',
+                    complete_ledgers: 'empty',
+                    server_state: 'connected',
+                  }
+                : {
+                    build_version: '2.3.0',
+                    complete_ledgers: '32570-92450100',
+                    server_state: 'full',
+                    validated_ledger: {
+                      seq: 92450100,
+                      base_fee_xrp: 0.00001,
+                    },
+                  },
+            },
+            _mockNode: 'n-syncing',
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const syncingPort = srv.address().port;
+
+  const healthyMock = new MockXrpldNode({
+    id: 'n-healthy-info',
+    roles: ['normal'],
+    ledgerIndex: 92450100,
+  });
+  const healthyUrl = await healthyMock.start(0);
+
+  const cfg = createConfig({
+    server: { host: '127.0.0.1', port: 0, heartbeatIntervalMs: 0, statsLogIntervalMs: 0 },
+    ledgerStream: { enabled: false, shareWithClients: false },
+    cache: { enabled: true, ttlMs: 80, commands: ['server_info'] },
+    nodes: [
+      {
+        id: 'n-syncing',
+        wsUrl: `ws://127.0.0.1:${syncingPort}/`,
+        roles: ['normal'],
+        poolSize: 1,
+        maxPathConns: 0,
+        maxSubscribeConns: 0,
+        rateLimit: { ratePerSec: 30, burst: 50 },
+      },
+      {
+        id: 'n-healthy-info',
+        wsUrl: healthyUrl,
+        roles: ['normal'],
+        poolSize: 1,
+        maxPathConns: 0,
+        maxSubscribeConns: 0,
+        rateLimit: { ratePerSec: 30, burst: 20 },
+      },
+    ],
+  });
+
+  const proxy = new ProxyServer(cfg);
+  const addr = await proxy.start();
+  const proxyUrl = `ws://127.0.0.1:${addr.port}/`;
+
+  try {
+    const client = await connectClient(proxyUrl);
+
+    // 1. n-syncing returns server_info without validated_ledger.base_fee_xrp -> retries onto n-healthy-info
+    const resp = await sendAndWait(client, { id: 'si-1', command: 'server_info' });
+    assert.equal(resp.status, 'success');
+    assert.equal(resp._mockNode, 'n-healthy-info');
+    assert.equal(resp.result.info.validated_ledger.base_fee_xrp, 0.00001);
+    assert.equal(proxy.getStats().totalRetries, 1);
+    assert.equal(proxy.getStats().lastRetry?.reason, 'incompleteServerInfo');
+
+    // Expire valid si-1 cache entry, then trip n-healthy-info so only incomplete server_info is returned
+    await new Promise((r) => setTimeout(r, 110));
+    proxy.nodeManager.getNode('n-healthy-info').tripCircuit();
+    const badResp = await sendAndWait(client, { id: 'si-2', command: 'server_info' });
+    assert.equal(badResp.result.info.validated_ledger, undefined);
+    assert.equal(proxy.getStats().cache.size, 0);
+
+    // Once n-syncing finishes syncing, next call fetches fresh valid server_info instead of stale cache
+    returnIncomplete = false;
+    const goodResp = await sendAndWait(client, { id: 'si-3', command: 'server_info' });
+    assert.equal(goodResp.result.info.validated_ledger.base_fee_xrp, 0.00001);
+    assert.equal(proxy.getStats().cache.size, 1);
+
+    client.close();
+  } finally {
+    await proxy.shutdown();
+    wss.clients.forEach((ws) => ws.terminate());
+    await new Promise((r) => wss.close(() => r()));
+    await new Promise((r) => srv.close(() => r()));
+    await healthyMock.stop();
+  }
+});
+
+
 
 
 
