@@ -359,6 +359,7 @@ export class NodeRuntime {
     this.lastErrorMessage = null;
     this.lastValidatedSeq = null;
     this.lastValidatedAt = null;
+    this.lastLagProbeAt = 0;
     this.clioVersion = null;
     this.currentRejectedUntil = 0;
     this.ledgerStreamSupported = true;
@@ -372,6 +373,7 @@ export class NodeRuntime {
     this.currentRejectedUntil = 0;
     this.clioVersion = null;
     this.ledgerStreamSupported = true;
+    this.lastLagProbeAt = 0;
   }
 
   isCurrentRejected(now = Date.now()) {
@@ -544,6 +546,10 @@ export class NodeRuntime {
       }
     }
     return null;
+  }
+
+  get isOnline() {
+    return this.hasOpenPoolConnection();
   }
 
   isHealthyForTraffic() {
@@ -761,6 +767,7 @@ export class NodeManager {
     this.pendingLedgerSubWaiters = [];
     this.streamSettleDeadline = 0;
     this.streamSettleTimer = null;
+    this.lagProbeTimer = null;
     this.totalRetries = 0;
     this.blacklistRetries = 0;
     this.blacklistBypassed = 0;
@@ -856,6 +863,15 @@ export class NodeManager {
       if (typeof this.streamSettleTimer.unref === 'function') {
         this.streamSettleTimer.unref();
       }
+
+      const staleMs = this.config.ledgerStream?.staleMs ?? 20000;
+      const probeIntervalMs = Math.max(5000, Math.floor(staleMs / 2));
+      this.lagProbeTimer = setInterval(() => {
+        this.probeStaleLaggingNodes();
+      }, probeIntervalMs);
+      if (typeof this.lagProbeTimer.unref === 'function') {
+        this.lagProbeTimer.unref();
+      }
     }
     for (const node of this.nodes) {
       node.startPool();
@@ -924,6 +940,12 @@ export class NodeManager {
         candidates = nonBlacklisted;
         skippedBlacklistNodes = filteredOut;
       }
+    }
+
+    const refMaxSeq = this.getReferenceMaxSeq(now);
+    const syncedByLag = candidates.filter((n) => !this.isNodeLagging(n, refMaxSeq));
+    if (syncedByLag.length > 0) {
+      candidates = syncedByLag;
     }
 
     if (requestedLedgerIndex !== null && requestedLedgerIndex !== undefined) {
@@ -1406,6 +1428,40 @@ export class NodeManager {
     }
   }
 
+  isNodeLagging(node, maxValidatedSeq, maxLag = this.limits.maxSafeLedgerLag ?? 15) {
+    if (!node || typeof node.lastValidatedSeq !== 'number') return false;
+    if (typeof maxValidatedSeq !== 'number') return false;
+    if (typeof maxLag !== 'number' || !Number.isFinite(maxLag) || maxLag < 0) {
+      return false;
+    }
+    return maxValidatedSeq - node.lastValidatedSeq > maxLag;
+  }
+
+  getReferenceMaxSeq(now = Date.now()) {
+    const { maxValidatedSeq } = this.computeLedgerWatermarks(now);
+    return maxValidatedSeq;
+  }
+
+  probeStaleLaggingNodes(now = Date.now()) {
+    if (this.destroyed || !this.isLedgerStreamEnabled()) return;
+    const staleMs = this.config.ledgerStream?.staleMs ?? 20000;
+    const maxValidatedSeq = this.getReferenceMaxSeq(now);
+    if (maxValidatedSeq === null) return;
+
+    for (const node of this.nodes) {
+      if (!node.isOnline || node.circuitState !== 'CLOSED') continue;
+      if (!this.isNodeLagging(node, maxValidatedSeq)) continue;
+      const telemetryStale =
+        !node.ledgerStreamSupported ||
+        typeof node.lastValidatedAt !== 'number' ||
+        now - node.lastValidatedAt >= staleMs;
+      if (!telemetryStale) continue;
+      if (node.lastLagProbeAt && now - node.lastLagProbeAt < staleMs) continue;
+      node.lastLagProbeAt = now;
+      void this.probeNodeLedger(node);
+    }
+  }
+
   computeLedgerWatermarks(now = Date.now()) {
     const staleMs = this.config.ledgerStream?.staleMs ?? 20000;
     const maxSafeLag = this.limits.maxSafeLedgerLag ?? 15;
@@ -1418,29 +1474,28 @@ export class NodeManager {
       (n) => typeof n.lastValidatedAt === 'number' && now - n.lastValidatedAt <= staleMs,
     );
 
-    const activePool =
-      freshHealthy.length > 0
-        ? freshHealthy
-        : sampledHealthyOnline.length > 0
-          ? sampledHealthyOnline
-          : sampledAll;
+    const maxPool = sampledHealthyOnline.length > 0 ? sampledHealthyOnline : sampledAll;
+    const activePool = freshHealthy.length > 0 ? freshHealthy : maxPool;
 
     let maxValidatedSeq = null;
     let minValidatedSeq = null;
     let safeValidatedSeq = null;
 
-    if (activePool.length > 0) {
-      for (const n of activePool) {
+    if (maxPool.length > 0) {
+      for (const n of maxPool) {
         const seq = n.lastValidatedSeq;
         if (maxValidatedSeq === null || seq > maxValidatedSeq) {
           maxValidatedSeq = seq;
         }
+      }
+    }
+
+    if (activePool.length > 0 && maxValidatedSeq !== null) {
+      for (const n of activePool) {
+        const seq = n.lastValidatedSeq;
         if (minValidatedSeq === null || seq < minValidatedSeq) {
           minValidatedSeq = seq;
         }
-      }
-      for (const n of activePool) {
-        const seq = n.lastValidatedSeq;
         if (maxValidatedSeq - seq <= maxSafeLag) {
           if (safeValidatedSeq === null || seq < safeValidatedSeq) {
             safeValidatedSeq = seq;
@@ -1665,7 +1720,13 @@ export class NodeManager {
     }
 
     const now = Date.now();
-    const sorted = [...availableNodes].sort((a, b) => {
+    const maxValidatedSeq = this.getReferenceMaxSeq(now);
+    const syncedAvailable = availableNodes.filter(
+      (n) => !this.isNodeLagging(n, maxValidatedSeq),
+    );
+    const poolToUse = syncedAvailable.length > 0 ? syncedAvailable : availableNodes;
+
+    const sorted = [...poolToUse].sort((a, b) => {
       if (a[activeKey] !== b[activeKey]) {
         return a[activeKey] - b[activeKey];
       }
@@ -1766,19 +1827,32 @@ export class NodeManager {
 
   getStats() {
     const now = Date.now();
-    const nodes = this.nodes.map((n) => n.getStats(now));
-    const healthyNodes = nodes.filter(
-      (n) => n.circuitState === 'CLOSED' && n.isOnline,
-    ).length;
-    const totalQps = Number(
-      nodes.reduce((sum, n) => sum + n.qps, 0).toFixed(2),
-    );
     const {
       maxValidatedSeq,
       minValidatedSeq,
       safeValidatedSeq,
       sampledLedgerNodes,
     } = this.computeLedgerWatermarks(now);
+
+    const nodes = this.nodes.map((n) => {
+      const base = n.getStats(now);
+      const ledgerLag =
+        typeof base.lastValidatedSeq === 'number' && typeof maxValidatedSeq === 'number'
+          ? Math.max(0, maxValidatedSeq - base.lastValidatedSeq)
+          : null;
+      const isLagging = this.isNodeLagging(n, maxValidatedSeq);
+      return {
+        ...base,
+        ledgerLag,
+        isLagging,
+      };
+    });
+    const healthyNodes = nodes.filter(
+      (n) => n.circuitState === 'CLOSED' && n.isOnline && !n.isLagging,
+    ).length;
+    const totalQps = Number(
+      nodes.reduce((sum, n) => sum + n.qps, 0).toFixed(2),
+    );
 
     this.pruneAccountSticky(now);
 
@@ -1811,6 +1885,10 @@ export class NodeManager {
     if (this.streamSettleTimer) {
       clearTimeout(this.streamSettleTimer);
       this.streamSettleTimer = null;
+    }
+    if (this.lagProbeTimer) {
+      clearInterval(this.lagProbeTimer);
+      this.lagProbeTimer = null;
     }
     if (this.pendingLedgerSubWaiters.length > 0) {
       const waiters = this.pendingLedgerSubWaiters.splice(0, this.pendingLedgerSubWaiters.length);

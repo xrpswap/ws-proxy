@@ -1798,6 +1798,139 @@ test('31. Upstream connection closed mid-request (upstreamUnavailable) transpare
   }
 });
 
+test('32. Excessively lagging nodes (> maxSafeLedgerLag) are marked out-of-sync and skipped for normal, sticky, and stateful queries until caught up', async () => {
+  const env = await setupCluster(
+    [
+      {
+        id: 'n-lag-far',
+        roles: ['normal', 'submit', 'path'],
+        ledgerIndex: 92450050, // lag = 50 > maxSafeLedgerLag (15)
+        maxPathConns: 2,
+        rateLimit: { ratePerSec: 30, burst: 50 },
+      },
+      {
+        id: 'n-synced-tip',
+        roles: ['normal', 'submit', 'path'],
+        ledgerIndex: 92450100,
+        maxPathConns: 2,
+        rateLimit: { ratePerSec: 30, burst: 15 },
+      },
+    ],
+    {
+      cache: { enabled: false },
+      ledgerStream: { enabled: true, shareWithClients: false },
+      limits: {
+        maxSafeLedgerLag: 15,
+        accountStickyTtlMs: 15000,
+        accountStickyWaitMs: 300,
+      },
+    },
+  );
+
+  try {
+    await new Promise((r) => setTimeout(r, 80));
+
+    const initialStats = env.proxy.getStats();
+    assert.equal(initialStats.healthyNodes, 1);
+    const lagNodeStat = initialStats.nodes.find((n) => n.id === 'n-lag-far');
+    const syncedNodeStat = initialStats.nodes.find((n) => n.id === 'n-synced-tip');
+    assert.equal(lagNodeStat.isLagging, true);
+    assert.equal(lagNodeStat.ledgerLag, 50);
+    assert.equal(syncedNodeStat.isLagging, false);
+    assert.equal(syncedNodeStat.ledgerLag, 0);
+
+    const client = await connectClient(env.proxyUrl);
+    const lagCmdsBefore = env.mocks['n-lag-far'].receivedCommands.length;
+
+    // 1. Normal queries & submit skip n-lag-far even though it has higher burst tokens
+    const rAi = await sendAndWait(client, {
+      id: 'lag-ai',
+      command: 'account_info',
+      account: 'rLagTestAccount1',
+    });
+    assert.equal(rAi.status, 'success');
+    assert.equal(rAi._mockNode, 'n-synced-tip');
+
+    const rBook = await sendAndWait(client, {
+      id: 'lag-book',
+      command: 'book_offers',
+      taker_gets: { currency: 'XRP' },
+      taker_pays: { currency: 'USD', issuer: 'rvYAfWj5gh67oV6fW32ZzP3Aw4Eubs59B' },
+    });
+    assert.equal(rBook.status, 'success');
+    assert.equal(rBook._mockNode, 'n-synced-tip');
+
+    const rSub = await sendAndWait(client, {
+      id: 'lag-sub',
+      command: 'submit',
+      tx_json: { Account: 'rLagTestAccount1', TransactionType: 'Payment' },
+    });
+    assert.equal(rSub.status, 'success');
+    assert.equal(rSub._mockNode, 'n-synced-tip');
+
+    // Stateful path_find also selects n-synced-tip instead of n-lag-far
+    const rPath = await sendAndWait(client, {
+      id: 'lag-path',
+      command: 'path_find',
+      subcommand: 'create',
+      source_account: 'rLagTestAccount1',
+      destination_account: 'rDest',
+      destination_amount: '1000',
+    });
+    assert.equal(rPath.status, 'success');
+    assert.equal(rPath._mockNode, 'n-synced-tip');
+    await sendAndWait(client, { id: 'lag-path-close', command: 'path_find', subcommand: 'close' });
+
+    assert.equal(env.mocks['n-lag-far'].receivedCommands.length, lagCmdsBefore);
+
+    // 2. If a sticky account node later falls behind > 15 ledgers, sticky skips it and fails over
+    env.proxy.nodeManager.recordAccountSticky('rStickyLagAcct', 'n-lag-far');
+    const rStickyAi = await sendAndWait(client, {
+      id: 'lag-sticky-ai',
+      command: 'account_info',
+      account: 'rStickyLagAcct',
+    });
+    assert.equal(rStickyAi.status, 'success');
+    assert.equal(rStickyAi._mockNode, 'n-synced-tip');
+
+    // 3. When n-lag-far catches up within maxSafeLedgerLag (92450095 -> lag=5 <= 15), it recovers
+    env.mocks['n-lag-far'].emitLedgerClosed(92450095);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const recoveredStats = env.proxy.getStats();
+    assert.equal(recoveredStats.healthyNodes, 2);
+    assert.equal(recoveredStats.nodes.find((n) => n.id === 'n-lag-far').isLagging, false);
+    assert.equal(recoveredStats.nodes.find((n) => n.id === 'n-lag-far').ledgerLag, 5);
+
+    const rRecovered = await sendAndWait(client, {
+      id: 'lag-recovered',
+      command: 'account_info',
+      account: 'rOtherAccount',
+    });
+    assert.equal(rRecovered.status, 'success');
+    assert.equal(rRecovered._mockNode, 'n-lag-far');
+
+    // 4. Fallback: if n-lag-far falls behind again AND n-synced-tip trips OPEN, n-lag-far still serves
+    env.mocks['n-synced-tip'].emitLedgerClosed(92450150);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(env.proxy.getStats().nodes.find((n) => n.id === 'n-lag-far').isLagging, true);
+
+    env.proxy.nodeManager.getNode('n-synced-tip').tripCircuit();
+    const rFallback = await sendAndWait(client, {
+      id: 'lag-fallback',
+      command: 'account_info',
+      account: 'rFallbackAccount',
+    });
+    assert.equal(rFallback.status, 'success');
+    assert.equal(rFallback._mockNode, 'n-lag-far');
+
+    client.close();
+  } finally {
+    await env.teardown();
+  }
+});
+
+
 
 
 

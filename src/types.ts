@@ -28,6 +28,8 @@ export interface NodeStats {
   lastLoadWarningAt: number | null;
   lastValidatedSeq?: number | null;
   lastValidatedAt?: number | null;
+  ledgerLag?: number | null;
+  isLagging?: boolean;
   clioVersion?: string | null;
   currentRejectedCooldownSec?: number;
   blacklistedCount?: number;

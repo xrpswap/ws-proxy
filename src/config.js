@@ -69,7 +69,7 @@ export const config = {
     reconnectMaxDelayMs: 15000,
     clioCooldownMs: 120000,
     ledgerRetryMaxAttempts: 2,
-    maxSafeLedgerLag: 15,
+    maxSafeLedgerLag: 10,
     blacklistCacheTtlMs: 0,
     blacklistCacheMaxEntries: 1000,
     accountStickyTtlMs: 15000,

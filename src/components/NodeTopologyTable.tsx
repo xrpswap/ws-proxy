@@ -186,6 +186,23 @@ export function NodeTopologyTable({
               {nodes.map((node) => {
                 const isBusy = busyNode === node.id;
                 const isMockOnline = node.mockOnline ?? node.isOnline;
+                const lag =
+                  node.ledgerLag !== undefined
+                    ? node.ledgerLag
+                    : typeof node.lastValidatedSeq === 'number' && maxValidatedSeq !== null
+                      ? Math.max(0, maxValidatedSeq - node.lastValidatedSeq)
+                      : null;
+                const isLagging =
+                  node.isLagging ?? (lag !== null && lag > maxSafeLedgerLag);
+                const lagLabel =
+                  lag === null
+                    ? null
+                    : lag === 0
+                      ? { text: 'Synced', cls: 'text-emerald-700' }
+                      : lag <= maxSafeLedgerLag
+                        ? { text: `-${lag} safe`, cls: 'text-slate-500' }
+                        : { text: `-${lag} lag`, cls: 'text-amber-700' };
+
                 return (
                   <tr key={node.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="py-3 px-3 align-middle">
@@ -210,6 +227,14 @@ export function NodeTopologyTable({
 
                     <td className="py-3 px-2.5 align-middle">
                       {renderStateLabel(node)}
+                      {isLagging && (
+                        <div
+                          className="text-[11px] font-mono text-amber-700 mt-0.5 whitespace-nowrap tabular-nums"
+                          title={`Not fully synced (-${lag ?? '?'} ledgers > ${maxSafeLedgerLag}); excluded from normal queries while synced peers exist`}
+                        >
+                          Lagging (-{lag ?? '?'})
+                        </div>
+                      )}
                       {node.isSlowedDown && (
                         <div
                           className="text-[11px] font-mono text-amber-700 mt-0.5 whitespace-nowrap"
@@ -252,32 +277,14 @@ export function NodeTopologyTable({
                             #{node.lastValidatedSeq}
                           </div>
                           <div className="text-[11px] mt-0.5">
-                            {(() => {
-                              const lag =
-                                maxValidatedSeq !== null
-                                  ? Math.max(0, maxValidatedSeq - node.lastValidatedSeq)
-                                  : null;
-                              const lagLabel =
-                                lag === null
-                                  ? null
-                                  : lag === 0
-                                    ? { text: 'Synced', cls: 'text-emerald-700' }
-                                    : lag <= maxSafeLedgerLag
-                                      ? { text: `-${lag} safe`, cls: 'text-slate-500' }
-                                      : { text: `-${lag} lag`, cls: 'text-amber-700' };
-                              return (
-                                <>
-                                  {lagLabel && (
-                                    <span className={lagLabel.cls}>{lagLabel.text}</span>
-                                  )}
-                                  {node.clioVersion && (
-                                    <span className="text-slate-400">
-                                      {lagLabel ? ' · ' : ''}Clio
-                                    </span>
-                                  )}
-                                </>
-                              );
-                            })()}
+                            {lagLabel && (
+                              <span className={lagLabel.cls}>{lagLabel.text}</span>
+                            )}
+                            {node.clioVersion && (
+                              <span className="text-slate-400">
+                                {lagLabel ? ' · ' : ''}Clio
+                              </span>
+                            )}
                           </div>
                         </>
                       ) : (
