@@ -1642,6 +1642,163 @@ test('30. Incomplete server_info missing validated_ledger.base_fee_xrp retries o
   }
 });
 
+test('31. Upstream connection closed mid-request (upstreamUnavailable) transparently retries on healthy peer', async () => {
+  const http = await import('node:http');
+  const { WebSocketServer } = await import('ws');
+
+  let dropNextRequest = false;
+  const dropSrv = http.createServer();
+  const dropWss = new WebSocketServer({ server: dropSrv });
+  dropWss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const req = JSON.parse(raw.toString('utf8'));
+      if (dropNextRequest) {
+        // Close socket mid-flight to trigger Upstream node "n-drop" connection closed (upstreamUnavailable)
+        ws.terminate();
+        return;
+      }
+      if (req.command === 'submit') {
+        ws.send(
+          JSON.stringify({
+            id: req.id,
+            status: 'success',
+            type: 'response',
+            result: {
+              accepted: true,
+              engine_result: 'tesSUCCESS',
+              tx_json: { Account: 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe', TransactionType: 'Payment' },
+            },
+            _mockNode: 'n-drop',
+          }),
+        );
+      } else {
+        ws.send(
+          JSON.stringify({
+            id: req.id,
+            status: 'success',
+            type: 'response',
+            result: { account_data: { Sequence: 10 } },
+            _mockNode: 'n-drop',
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise((r) => dropSrv.listen(0, '127.0.0.1', r));
+  const dropPort = dropSrv.address().port;
+
+  const healthyMock = new MockXrpldNode({
+    id: 'n-healthy-peer',
+    roles: ['normal', 'submit'],
+    ledgerIndex: 92450100,
+  });
+  const healthyUrl = await healthyMock.start(0);
+
+  const cfg = createConfig({
+    server: { host: '127.0.0.1', port: 0, heartbeatIntervalMs: 0, statsLogIntervalMs: 0 },
+    ledgerStream: { enabled: false, shareWithClients: false },
+    limits: {
+      circuitBreakerThreshold: 5,
+      reconnectBaseDelayMs: 30,
+      reconnectMaxDelayMs: 60,
+      accountStickyTtlMs: 15000,
+      accountStickyWaitMs: 300,
+    },
+    nodes: [
+      {
+        id: 'n-drop',
+        wsUrl: `ws://127.0.0.1:${dropPort}/`,
+        roles: ['normal', 'submit'],
+        poolSize: 1,
+        maxPathConns: 0,
+        maxSubscribeConns: 0,
+        rateLimit: { ratePerSec: 30, burst: 50 },
+      },
+      {
+        id: 'n-healthy-peer',
+        wsUrl: healthyUrl,
+        roles: ['normal', 'submit'],
+        poolSize: 1,
+        maxPathConns: 0,
+        maxSubscribeConns: 0,
+        rateLimit: { ratePerSec: 30, burst: 20 },
+      },
+    ],
+  });
+
+  const proxy = new ProxyServer(cfg);
+  const addr = await proxy.start();
+  const proxyUrl = `ws://127.0.0.1:${addr.port}/`;
+
+  try {
+    const client = await connectClient(proxyUrl);
+
+    // First submit succeeds on n-drop and sets sticky for the account to n-drop
+    const s1 = await sendAndWait(client, {
+      id: 'drop-init',
+      command: 'submit',
+      tx_json: { Account: 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe', TransactionType: 'Payment' },
+    });
+    assert.equal(s1.status, 'success');
+    assert.equal(s1._mockNode, 'n-drop');
+    assert.equal(proxy.nodeManager.getStickyNodeId('rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe'), 'n-drop');
+
+    // Now arm socket termination on n-drop -> account_info hits sticky n-drop, drops mid-flight,
+    // and transparently retries onto n-healthy-peer!
+    dropNextRequest = true;
+    const ai = await sendAndWait(client, {
+      id: 'drop-ai-retry',
+      command: 'account_info',
+      account: 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe',
+    });
+    assert.equal(ai.status, 'success');
+    assert.equal(ai._mockNode, 'n-healthy-peer');
+
+    const statsAfterAi = proxy.getStats();
+    assert.equal(statsAfterAi.totalRetries, 1);
+    assert.equal(statsAfterAi.lastRetry?.reason, 'upstreamUnavailable');
+    assert.equal(statsAfterAi.lastRetry?.fromNodeId, 'n-drop');
+    assert.equal(statsAfterAi.lastRetry?.toNodeId, 'n-healthy-peer');
+    assert.equal(statsAfterAi.nodes.find((n) => n.id === 'n-drop').retriedOut, 1);
+    assert.equal(proxy.nodeManager.getStickyNodeId('rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe'), null);
+
+    // Wait briefly for n-drop to reconnect, then verify submit also retries when n-drop terminates mid-flight
+    await new Promise((r) => setTimeout(r, 80));
+    const s2 = await sendAndWait(client, {
+      id: 'drop-sub-retry',
+      command: 'submit',
+      tx_json: { Account: 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe', TransactionType: 'Payment' },
+    });
+    assert.equal(s2.status, 'success');
+    assert.equal(s2._mockNode, 'n-healthy-peer');
+    assert.equal(
+      proxy.nodeManager.getStickyNodeId('rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe'),
+      'n-healthy-peer',
+    );
+
+    // If no healthy peer remains (n-healthy-peer OPEN) and n-drop drops, upstreamUnavailable is returned cleanly
+    await new Promise((r) => setTimeout(r, 80));
+    proxy.nodeManager.getNode('n-healthy-peer').tripCircuit();
+    const noPeerErr = await sendAndWait(client, {
+      id: 'drop-no-peer',
+      command: 'account_info',
+      account: 'rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe',
+    });
+    assert.equal(noPeerErr.status, 'error');
+    assert.equal(noPeerErr.error, 'upstreamUnavailable');
+
+    client.close();
+  } finally {
+    await proxy.shutdown();
+    dropWss.clients.forEach((ws) => ws.terminate());
+    await new Promise((r) => dropWss.close(() => r()));
+    await new Promise((r) => dropSrv.close(() => r()));
+    await healthyMock.stop();
+  }
+});
+
+
 
 
 

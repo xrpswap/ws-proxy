@@ -132,17 +132,18 @@ class UpstreamPoolConnection {
         this.ws = null;
       }
 
-      const pendingError = createProxyError(
-        'upstreamUnavailable',
-        `Upstream node "${this.node.id}" connection closed`,
-      );
-      this.rejectPendingForConn(pendingError);
-      this.rejectOutboundQueue(pendingError);
-
       if (!this.destroyed) {
         this.node.recordFailure('poolDisconnect');
         this.scheduleReconnect();
       }
+
+      const pendingError = createProxyError(
+        'upstreamUnavailable',
+        `Upstream node "${this.node.id}" connection closed`,
+      );
+      pendingError.node = this.node;
+      this.rejectPendingForConn(pendingError);
+      this.rejectOutboundQueue(pendingError);
     };
 
     ws.on('open', onOpen);
@@ -752,6 +753,7 @@ export class NodeManager {
       maxWaitMs: this.limits.queueMaxWaitMs,
     });
     this.started = false;
+    this.destroyed = false;
     this.ledgerSnapshots = new Map();
     this.highestSnapshotSeq = 0;
     this.lastBroadcastSeq = 0;
@@ -1068,6 +1070,13 @@ export class NodeManager {
     const upstreamPayload = { ...payload, id: proxyId };
 
     return new Promise((resolve, reject) => {
+      const rejectWithNode = (err) => {
+        if (err && typeof err === 'object' && !err.node) {
+          err.node = node;
+        }
+        reject(err);
+      };
+
       const timer = setTimeout(() => {
         const entry = this.pendingRequests.get(proxyId);
         if (!entry) return;
@@ -1076,7 +1085,7 @@ export class NodeManager {
           node.halfOpenInFlight = false;
         }
         node.recordFailure('upstreamTimeout');
-        reject(
+        rejectWithNode(
           createProxyError(
             'upstreamTimeout',
             `Upstream node "${node.id}" timed out after ${this.limits.requestTimeoutMs}ms`,
@@ -1096,7 +1105,7 @@ export class NodeManager {
         node,
         conn,
         resolve: (restored) => resolve({ node, response: restored }),
-        reject,
+        reject: rejectWithNode,
       });
 
       const sent = conn.sendRaw(JSON.stringify(upstreamPayload));
@@ -1107,7 +1116,7 @@ export class NodeManager {
           node.halfOpenInFlight = false;
         }
         node.recordFailure('sendFailed');
-        reject(
+        rejectWithNode(
           createProxyError(
             'upstreamUnavailable',
             `Upstream node "${node.id}" connection unavailable`,
@@ -1157,6 +1166,26 @@ export class NodeManager {
       } catch (err) {
         if (lastResponse && err.code === 'noNodesAvailable') {
           return lastResponse;
+        }
+        if (
+          err?.code === 'upstreamUnavailable' &&
+          !this.destroyed &&
+          err.node &&
+          attempt + 1 < maxAttempts
+        ) {
+          const failedNode = err.node;
+          this.clearStickyIfNode(stickyAccount, failedNode.id);
+          excludedNodeIds.add(failedNode.id);
+          const { healthyConnected } = this.getEligibleStatelessNodes(
+            routeInfo.role,
+            excludedNodeIds,
+          );
+          if (healthyConnected.length > 0) {
+            failedNode.retriedOut += 1;
+            this.totalRetries += 1;
+            pendingRetrySource = { node: failedNode, reason: 'upstreamUnavailable' };
+            continue;
+          }
         }
         throw err;
       }
@@ -1776,6 +1805,7 @@ export class NodeManager {
   }
 
   destroy() {
+    this.destroyed = true;
     this.rateQueue.clear();
     this.onSafeLedgerAdvanced = null;
     if (this.streamSettleTimer) {
